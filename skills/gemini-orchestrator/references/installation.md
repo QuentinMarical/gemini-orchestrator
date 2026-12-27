@@ -1,32 +1,29 @@
-# Installer et connecter Gemini
+# Les trois voies vers Gemini
 
-Il faut `git`, Python 3.9+ et l'une des deux CLI de Google. L'installation et la connexion sont faites par l'utilisateur, ou avec son accord.
+Il faut `git` et Python 3.9+ dans tous les cas.
 
-| Accès de l'utilisateur | CLI |
-|---|---|
-| Clé d'API Gemini payante, licence Code Assist Standard ou Enterprise | Gemini CLI (`gemini`) |
-| Compte Google personnel, gratuit, AI Pro ou Ultra | Antigravity CLI (`agy`) |
+| Voie | Accès | Quota |
+|---|---|---|
+| `web` (défaut) | Application Gemini dans le navigateur, sans clé | celui de l'application Gemini |
+| `--backend agy` | Antigravity CLI, compte Google, sans clé | celui d'Antigravity, réduit hors abonnement Ultra |
+| `--backend gemini` | Gemini CLI, clé d'API payante ou licence Code Assist entreprise | selon la clé ou la licence |
 
-Depuis le 18 juin 2026, Gemini CLI ne sert plus les comptes Google personnels.
+La variable `GEMINI_ORCHESTRATOR_BACKEND` change la voie par défaut. `--model` ne concerne que les deux CLI ; sur le web, l'utilisateur choisit le modèle dans l'application.
 
-## Gemini CLI
+## Web
 
-`npm install -g @google/gemini-cli` (testé avec la version 0.74.1 ; le script utilise `--admin-policy` et `--skip-trust`).
+Rien à installer. Il faut un navigateur que Claude peut piloter : celui de l'application Claude, ou Claude in Chrome. Voir `navigateur.md`.
 
-La clé se place dans la variable `GEMINI_API_KEY`, définie par l'utilisateur dans son propre terminal ou son gestionnaire de secrets avant de lancer Claude. Elle ne passe jamais par la conversation.
+Selon les réglages d'activité du compte, Google peut conserver les conversations et s'en servir pour améliorer ses services. L'utilisateur vérifie ce réglage avant d'envoyer du code sensible. Les conditions de Google encadrent l'accès automatisé à ses services : garde un rythme normal, un message à la fois, à la demande de l'utilisateur.
 
 ## Antigravity CLI
 
-Instructions officielles : https://antigravity.google/docs/cli/ . L'utilisateur lance ensuite `agy login` une fois ; les appels automatiques réutilisent cette connexion.
+Installation officielle : https://antigravity.google/docs/cli/ (version 1.6 ou plus récente, à cause de `--no-server`). L'utilisateur lance ensuite `agy login` une fois. Le script retire `GEMINI_API_KEY` et `GOOGLE_API_KEY` de l'environnement d'`agy`, pour ne jamais facturer une clé par surprise.
 
-## Choix automatique
+## Gemini CLI
 
-Avec une clé d'API, le script préfère `gemini` ; sinon `agy`. Pour forcer : `--backend gemini`, `--backend agy`, ou la variable `GEMINI_ORCHESTRATOR_BACKEND`. `--model` transmet un nom de modèle ; sans lui, la CLI prend son modèle par défaut.
+`npm install -g @google/gemini-cli` (testé avec la 0.74.1). Depuis le 18 juin 2026, il ne sert plus les comptes Google personnels. La clé se place dans la variable `GEMINI_API_KEY`, définie par l'utilisateur hors de la conversation.
 
-## Où cela fonctionne
+## Isolation des CLI
 
-Là où Claude peut lancer des commandes, avec la CLI connectée et l'accès réseau à Google : en pratique Claude Code sur l'ordinateur de l'utilisateur. Dans un espace distant, la CLI, la connexion et l'accès réseau sont à prévoir à chaque nouvelle session.
-
-## Isolation
-
-Gemini tourne dans un dossier temporaire vide et tous ses outils sont refusés. Ne remplace pas cela par le mode plan de Gemini CLI : hors terminal interactif, sa documentation indique qu'il passe automatiquement en exécution sans validation à la sortie du plan. Si l'organisation impose ses propres règles dans le dossier système de Gemini CLI, `--admin-policy` est ignoré ; il reste alors le dossier vide et le refus par défaut des actions à confirmer.
+Elles tournent dans un dossier temporaire vide, tous leurs outils refusés. Ne remplace pas cela par le mode plan de Gemini CLI : hors terminal interactif, sa documentation indique qu'il passe automatiquement en exécution sans validation à la sortie du plan. Si l'organisation impose ses règles dans le dossier système de Gemini CLI, `--admin-policy` est ignoré ; restent le dossier vide et le refus par défaut des actions à confirmer.

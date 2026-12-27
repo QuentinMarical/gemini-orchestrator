@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Pont entre Claude (exécutant) et Gemini (orchestrateur et réviseur).
 
-Gemini ne reçoit que du texte : il tourne dans un dossier temporaire vide, tous
-ses outils refusés. Il renvoie du JSON que ce script valide. Seul Claude agit.
+Par défaut (« web »), le script prépare le message, Claude le porte dans
+l'application Gemini avec le navigateur, puis rend la réponse au script : aucune
+clé d'API. Les CLI « agy » et « gemini » restent possibles ; elles tournent dans
+un dossier vide, tous leurs outils refusés. Le JSON reçu est toujours validé.
 Python 3.9+, bibliothèque standard uniquement. Sortie : un objet JSON sur stdout.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -185,20 +188,66 @@ def guard(prompt, secrets_checked):
 # ---------- Gemini ----------
 
 def pick_backend(wanted):
-    wanted = wanted or os.environ.get("GEMINI_ORCHESTRATOR_BACKEND") or "auto"
-    found = {n: shutil.which(n) for n in ("gemini", "agy")}
-    if wanted != "auto":
-        if not found.get(wanted):
-            raise BridgeError("not_installed", f"« {wanted} » introuvable dans le PATH.")
-        return wanted, found[wanted]
-    # Gemini CLI ne sert plus les comptes personnels : avec une clé d'API il passe
-    # en premier, sinon Antigravity CLI (agy).
-    has_key = any(os.environ.get(k) for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY"))
-    for name in (("gemini", "agy") if has_key else ("agy", "gemini")):
-        if found[name]:
-            return name, found[name]
-    raise BridgeError("not_installed", "Ni « gemini » ni « agy » dans le PATH. "
-                      "Voir references/installation.md.")
+    wanted = wanted or os.environ.get("GEMINI_ORCHESTRATOR_BACKEND") or "web"
+    if wanted not in ("web", "agy", "gemini"):
+        raise BridgeError("input", f"Voie inconnue : {wanted}")
+    if wanted == "web":
+        return "web", None
+    exe = shutil.which(wanted)
+    if not exe:
+        raise BridgeError("not_installed", f"« {wanted} » introuvable dans le PATH. "
+                          "Voir references/installation.md.")
+    return wanted, exe
+
+
+def to_clipboard(text):
+    """Copie dans le presse-papiers local ; faux si aucun outil n'est disponible."""
+    if os.name == "nt":
+        cmds, data = [["clip"]], text.encode("utf-16")
+    elif sys.platform == "darwin":
+        cmds, data = [["pbcopy"]], text.encode("utf-8")
+    else:
+        cmds, data = [["wl-copy"], ["xclip", "-selection", "clipboard"]], text.encode("utf-8")
+    for cmd in cmds:
+        if shutil.which(cmd[0]):
+            try:
+                if subprocess.run(cmd, input=data, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=15).returncode == 0:
+                    return True
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    return False
+
+
+def web_exchange(prompt, validate, opts):
+    """Premier appel : prépare le message. Second, avec --reply-file : valide la réponse.
+
+    L'identifiant est l'empreinte du message. Si le code, les notes ou les preuves ont
+    changé entre-temps, il ne correspond plus : on n'approuve jamais un code non relu.
+    """
+    rid = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:10]
+    box = state_dir(repo_root())
+    if not opts.reply_file:
+        text = (prompt + f'\nAjoute au JSON la clé "request_id": "{rid}". '
+                "Réponds dans un seul bloc de code ```json, sans rien d'autre.\n")
+        out = box / "message.md"
+        out.write_text(text, encoding="utf-8")
+        raise BridgeError("relay", "Message prêt à porter dans Gemini, puis relancer la même "
+                          "commande avec --reply-file.", request_id=rid, message_file=str(out),
+                          characters=len(text),
+                          clipboard=to_clipboard(text) if opts.clipboard else False)
+    problem = "aucun objet JSON"
+    for obj in json_objects(read_text(opts.reply_file, "Réponse")):
+        if obj.get("request_id") != rid:
+            problem = ("request_id différent : réponse à un autre message, ou code, notes ou "
+                       "preuves modifiés depuis l'envoi")
+            continue
+        try:
+            return validate(obj), "web"
+        except ValueError as e:
+            problem = str(e)
+            break
+    raise BridgeError("bad_reply", f"Réponse de Gemini inexploitable : {problem}.")
 
 
 def json_objects(text):
@@ -235,8 +284,13 @@ def call_model(prompt, opts):
             stdin = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
         if opts.model:
             cmd[1:1] = ["--model", opts.model]
+        env = dict(os.environ)
+        if name == "agy":   # connexion au compte Google seulement, jamais de clé facturée
+            cmd.insert(1, "--no-server")
+            for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+                env.pop(k, None)
         try:
-            p = subprocess.run(cmd, cwd=work, input=stdin.encode("utf-8"),
+            p = subprocess.run(cmd, cwd=work, env=env, input=stdin.encode("utf-8"),
                                capture_output=True, timeout=opts.timeout)
         except subprocess.TimeoutExpired:
             raise BridgeError("timeout", f"Pas de réponse en {opts.timeout} s.")
@@ -271,6 +325,8 @@ def call_model(prompt, opts):
 
 def ask(prompt, validate, opts):
     guard(prompt, opts.secrets_checked)
+    if pick_backend(opts.backend)[0] == "web":
+        return web_exchange(prompt, validate, opts)
     problem = ""
     for _ in range(2):
         extra = f"\nTa réponse précédente était invalide ({problem}). Renvoie le JSON demandé." if problem else ""
@@ -358,13 +414,19 @@ def progress(s):
     i, steps = s["current"], s["steps"]
     return {"done": i, "total": len(steps),
             "current_step": {"number": i + 1, **steps[i]} if i < len(steps) else None,
+            "review_mode": "par étape" if s["per_step"] else "groupée",
             "rounds": s["rounds"], "finished": s.get("finished", False)}
 
 
 def cmd_check(root, o):
     name, exe = pick_backend(o.backend)
     r = {"backend": name, "path": exe, "repo": str(root), "withheld_files": withheld(root)}
-    if o.ping:
+    if name == "agy":   # ne consomme aucun message
+        p = subprocess.run([exe, "login", "--status"], capture_output=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
+        if p.returncode:
+            raise BridgeError("auth", "Non connecté : l'utilisateur doit lancer « agy login ».")
+    elif o.ping and name == "gemini":
         call_model('Réponds exactement : {"ok": true}', o)
         r["ping"] = "ok"
     return r
@@ -379,7 +441,7 @@ def cmd_plan(root, o):
     if not goal:
         raise BridgeError("input", "Objectif vide.")
     prompt = (RULES + "\nTÂCHE : découpe l'objectif en 1 à 8 étapes ordonnées, chacune petite, "
-              "vérifiable et révisable séparément. S'il te manque un fichier indispensable, "
+              "et vérifiable. S'il te manque un fichier indispensable, "
               "remplis need_files et laisse steps vide.\nFORMAT : " + PLAN_SHAPE
               + section("OBJECTIF", goal) + notes(o.notes_file) + tree_listing(root)
               + project_files(root, o.file))
@@ -388,7 +450,7 @@ def cmd_plan(root, o):
     result = {"backend": backend, "plan": plan, "session_started": False}
     if plan["steps"] and not plan["need_files"] and not plan["questions"]:
         s = {"goal": goal, "steps": plan["steps"], "current": 0, "rounds": 0,
-             "start_tree": tree, "step_tree": tree, "history": [], "finished": False}
+             "per_step": o.per_step, "final_rounds": 0, "start_tree": tree, "step_tree": tree, "history": [], "finished": False}
         save(root, s)
         result.update(session_started=True, progress=progress(s))
     return result
@@ -436,24 +498,36 @@ def cmd_review(root, o):
     return {"backend": backend, "review": r, "progress": progress(s), "withheld_files": withheld(root)}
 
 
-def whole_review(root, o, goal, base, now):
+def whole_review(root, o, goal, base, now, extra=""):
     changes = diff(root, base, now)
     if not changes:
         raise BridgeError("no_changes", "Aucune modification à réviser.")
     prompt = (RULES + "\nTÂCHE : révise l'ensemble des modifications : cohérence entre fichiers, "
               "exactitude, sécurité, régressions, cas limites, tests. Pas de remarque de goût. "
+              "Signale tous les défauts en une seule fois : les échanges sont comptés. "
+              "Si Claude conteste une remarque avec une preuve valable, retire-la. "
               "Verdict approve, changes ou ask_user ; laisse steps vide.\nFORMAT : " + REVIEW_SHAPE
-              + section("OBJECTIF", goal) + notes(o.notes_file) + evidence(o.evidence_file)
+              + section("OBJECTIF", goal) + extra + notes(o.notes_file) + evidence(o.evidence_file)
               + section("DIFF COMPLET", changes) + project_files(root, o.file))
     return ask(prompt, valid_review, o)
 
 
 def cmd_final(root, o):
     s = load(root)
-    if s["current"] < len(s["steps"]):
+    if s["per_step"] and s["current"] < len(s["steps"]):
         raise BridgeError("steps_left", "Des étapes ne sont pas encore approuvées.", progress=progress(s))
-    r, backend = whole_review(root, o, s["goal"], s["start_tree"], snapshot(root))
-    s["finished"] = r["verdict"] == "approve"
+    if s["final_rounds"] >= MAX_ROUNDS and not o.extra_round:
+        raise BridgeError("max_rounds", f"{MAX_ROUNDS} relectures finales sans accord. "
+                          "L'utilisateur doit trancher.", last=s["history"][-1])
+    previous = [h for h in s["history"] if h["step"] == "final"]
+    extra = section("PLAN", json.dumps(s["steps"], ensure_ascii=False, indent=1))
+    if previous:
+        extra += section("TOURS PRÉCÉDENTS", json.dumps(previous, ensure_ascii=False, indent=1))
+    r, backend = whole_review(root, o, s["goal"], s["start_tree"], snapshot(root), extra)
+    if r["verdict"] == "approve":
+        s.update(finished=True, current=len(s["steps"]))
+    elif r["verdict"] != "ask_user" and (r["issues"] or not r["need_files"]):
+        s["final_rounds"] += 1
     s["history"].append({"step": "final", "verdict": r["verdict"], "summary": r["summary"],
                          "issues": r["issues"]})
     save(root, s)
@@ -480,7 +554,11 @@ def cmd_status(root, o):
 
 def main():
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--backend", choices=["auto", "gemini", "agy"])
+    common.add_argument("--backend", choices=["web", "agy", "gemini"],
+                        help="défaut : web (application Gemini, sans clé)")
+    common.add_argument("--reply-file", help="voie web : fichier contenant la réponse de Gemini")
+    common.add_argument("--clipboard", action="store_true",
+                        help="voie web : copie aussi le message dans le presse-papiers")
     common.add_argument("--model", help="modèle Gemini ; par défaut celui de la CLI")
     common.add_argument("--timeout", type=int, default=540, help="secondes par appel")
     common.add_argument("--secrets-checked", action="store_true",
@@ -498,9 +576,12 @@ def main():
     c = sub.add_parser("plan", parents=[common, ctx])
     c.add_argument("--goal-file", required=True)
     c.add_argument("--new", action="store_true", help="remplace la session en cours")
+    c.add_argument("--per-step", action="store_true",
+                   help="relecture après chaque étape (plus de messages)")
     c = sub.add_parser("review", parents=[common, ctx, ev])
     c.add_argument("--extra-round", action="store_true", help="si l'utilisateur accorde un tour de plus")
-    sub.add_parser("final", parents=[common, ctx, ev])
+    c = sub.add_parser("final", parents=[common, ctx, ev])
+    c.add_argument("--extra-round", action="store_true", help="si l'utilisateur accorde un tour de plus")
     c = sub.add_parser("audit", parents=[common, ctx, ev])
     c.add_argument("--goal-file")
     c.add_argument("--base", help="commit ou branche de comparaison (défaut : HEAD)")
@@ -511,7 +592,10 @@ def main():
     try:
         out, code = {"ok": True, **globals()["cmd_" + o.cmd](repo_root(), o)}, 0
     except BridgeError as e:
-        out, code = {"ok": False, "error": e.payload}, 1
+        if e.payload["type"] == "relay":   # pas une erreur : au tour du navigateur
+            out, code = {"ok": True, "relay": e.payload}, 0
+        else:
+            out, code = {"ok": False, "error": e.payload}, 1
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return code
 
