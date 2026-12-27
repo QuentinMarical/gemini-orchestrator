@@ -41,7 +41,7 @@ Dans un dépôt git, demandez par exemple :
 ## Garde-fous
 
 - **Gemini n'exécute rien.** Il reçoit du texte et renvoie un avis ; seul Claude agit sur le projet.
-- **Pas d'approbation à l'aveugle.** Chaque message porte une empreinte : si le code change avant la réponse, elle est refusée.
+- **Pas d'approbation à l'aveugle.** Chaque message porte une empreinte : si le code change avant la réponse, elle est refusée. Quand le contexte est joint en fichier, un code placé à la fin prouve que Gemini l'a lu jusqu'au bout.
 - **Claude obéit à l'orchestrateur**, sauf erreur de fait, qu'il lui signale preuve à l'appui, et sauf action sensible (publier, supprimer, installer), qui demande votre accord. Après trois tours sans accord, l'utilisateur tranche.
 - **Fichiers sensibles exclus.** `.env`, clés et fichiers d'identifiants ne sont jamais envoyés, et un motif de secret connu bloque l'envoi.
 - **Dépôt préservé.** Les diffs passent par un index temporaire : ni votre index ni votre historique ne changent.
@@ -51,7 +51,7 @@ Dans un dépôt git, demandez par exemple :
 - L'objectif, les noms de fichiers, les diffs, les sorties de tests et les fichiers joints sont envoyés à Google, ou à Brave pendant le relais. La détection des secrets repose sur des motifs : un secret d'un autre format passerait.
 - Selon les réglages de votre compte, Google peut conserver les conversations Gemini et s'en servir. Ses conditions encadrent aussi l'accès automatisé à ses services : le skill envoie un message à la fois, à votre demande.
 - Les voies web dépendent des pages de Gemini et de Brave, qui peuvent changer.
-- Gemini et Ask Brave testés pour de vrai sur de petits exemples avec le navigateur intégré, sans compte. La connexion à un compte Google et une vraie panne de quota n'ont pas été testées. Le collage par presse-papiers, prévu pour les longs messages, n'a pas été testé. Gemini CLI 0.74.1 a été testé face à un serveur simulé ; pour Antigravity CLI 1.6.4, seules les options et la réponse d'un compte non connecté l'ont été.
+- Gemini et Ask Brave testés pour de vrai sur de petits exemples avec le navigateur intégré. Une vraie panne de quota n'a pas été testée. Gemini CLI 0.74.1 a été testé face à un serveur simulé ; pour Antigravity CLI 1.6.4, seules les options et la réponse d'un compte non connecté l'ont été.
 
 ## Licence
 

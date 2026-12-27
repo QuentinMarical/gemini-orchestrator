@@ -20,7 +20,7 @@ Lance-le depuis le dépôt de l'utilisateur, avec le chemin absolu du script (so
 
 Par défaut, le message passe par l'application web Gemini, dans le navigateur de l'application Claude. Chaque commande qui consulte Gemini (`plan`, `review`, `final`, `audit`) se fait donc en deux temps :
 
-1. La commande renvoie `relay` avec `to`, `message_files` et `request_id`. Lis `references/navigateur.md` et porte le message dans Gemini ou Ask Brave.
+1. La commande renvoie `relay` avec `to`, `message_files` et `request_id`. Lis `references/navigateur.md` et porte le message dans Gemini ou Ask Brave. Un contexte long vient à part, dans `attachment` : la consigne se saisit dans la zone de texte, seul `contexte.txt` se joint.
 2. Enregistre la réponse dans un fichier et relance la même commande avec `--reply-file <fichier>`. Le script la valide et fait avancer la session.
 
 **Quota Gemini épuisé** : propose de passer à Ask Brave, puis `use brave`. Le script transmet le plan et un résumé des derniers échanges ; la mission continue au même point. La procédure et le retour à Gemini sont dans `references/navigateur.md`.
@@ -82,7 +82,7 @@ Après trois tours sans accord, le script renvoie `max_rounds`. Expose les deux 
 | `suspected_secret` | Rien n'est parti. Retire le secret du code. `--secrets-checked` seulement si l'utilisateur confirme que c'est un faux positif. |
 | `sensitive_file` | Le fichier (`.env`, clé...) n'est jamais envoyé. Décris son rôle dans les notes, sans valeur. |
 | `too_large` | Réduis les fichiers joints ou découpe l'étape. |
-| `bad_reply` | Voir « Contrôles » dans `references/navigateur.md`. |
+| `bad_reply`, ou refus de Gemini | Voir « Contrôles » dans `references/navigateur.md`. |
 | `quota` | Propose le relais Ask Brave ou l'attente ; la session reste enregistrée. |
 | `timeout`, `not_installed`, `auth` | Ne concernent que les CLI : voir `references/installation.md`. |
 | `no_repo` | Propose `git init`. |
