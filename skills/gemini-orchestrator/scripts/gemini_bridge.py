@@ -3,7 +3,8 @@
 
 Par défaut (« web »), le script prépare le message, Claude le porte dans
 l'application Gemini avec le navigateur, puis rend la réponse au script : aucune
-clé d'API. Les CLI « agy » et « gemini » restent possibles ; elles tournent dans
+clé d'API. « brave » fait de même avec Ask Brave, quand le quota Gemini est
+épuisé. Chaque échange est archivé localement. Les CLI « agy » et « gemini » restent possibles ; elles tournent dans
 un dossier vide, tous leurs outils refusés. Le JSON reçu est toujours validé.
 Python 3.9+, bibliothèque standard uniquement. Sortie : un objet JSON sur stdout.
 """
@@ -16,11 +17,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 MAX_ROUNDS = 3
 MAX_PROMPT = 600_000      # caractères
 MAX_EVIDENCE = 30_000
+MAX_JOURNAL = 6_000
+BRAVE_PART = 30_000       # Brave ne publie pas de limite ; 40 000 caractères passaient fin 2026
+BROWSER = {"web": "Gemini", "brave": "Ask Brave"}
 SENSITIVE = [
     ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore",
     "id_rsa*", "id_ed25519*", "id_ecdsa*", ".netrc", ".npmrc", ".pypirc",
@@ -189,10 +194,10 @@ def guard(prompt, secrets_checked):
 
 def pick_backend(wanted):
     wanted = wanted or os.environ.get("GEMINI_ORCHESTRATOR_BACKEND") or "web"
-    if wanted not in ("web", "agy", "gemini"):
+    if wanted not in ("web", "brave", "agy", "gemini"):
         raise BridgeError("input", f"Voie inconnue : {wanted}")
-    if wanted == "web":
-        return "web", None
+    if wanted in BROWSER:
+        return wanted, None
     exe = shutil.which(wanted)
     if not exe:
         raise BridgeError("not_installed", f"« {wanted} » introuvable dans le PATH. "
@@ -219,35 +224,94 @@ def to_clipboard(text):
     return False
 
 
-def web_exchange(prompt, validate, opts):
+def split_parts(text, size, rid):
+    """Découpe aux fins de ligne. Chaque partie dit combien il en vient."""
+    if not size or len(text) <= size:
+        return [text]
+    room, chunks, cur = max(size - 400, 500), [], ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > room:   # ligne démesurée (code minifié)
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.append(line[:room])
+            line = line[room:]
+        if len(cur) + len(line) > room:
+            chunks.append(cur)
+            cur = ""
+        cur += line
+    if cur:
+        chunks.append(cur)
+    n, out = len(chunks), []
+    for i, c in enumerate(chunks, 1):
+        head = f"[Message {rid[:4]}, partie {i} sur {n}]\n"
+        tail = (f"\n[Fin de la partie {i} sur {n}. N'analyse rien encore : réponds seulement "
+                f"« Reçu {i} ».]\n" if i < n else "\n[Dernière partie. Traite maintenant l'ensemble.]\n")
+        out.append(head + c + tail)
+    return out
+
+
+def browser_exchange(name, prompt, validate, opts):
     """Premier appel : prépare le message. Second, avec --reply-file : valide la réponse.
 
     L'identifiant est l'empreinte du message. Si le code, les notes ou les preuves ont
     changé entre-temps, il ne correspond plus : on n'approuve jamais un code non relu.
     """
     rid = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:10]
-    box = state_dir(repo_root())
+    root = repo_root()
+    box = state_dir(root)
     if not opts.reply_file:
         text = (prompt + f'\nAjoute au JSON la clé "request_id": "{rid}". '
                 "Réponds dans un seul bloc de code ```json, sans rien d'autre.\n")
-        out = box / "message.md"
-        out.write_text(text, encoding="utf-8")
-        raise BridgeError("relay", "Message prêt à porter dans Gemini, puis relancer la même "
-                          "commande avec --reply-file.", request_id=rid, message_file=str(out),
-                          characters=len(text),
-                          clipboard=to_clipboard(text) if opts.clipboard else False)
+        if name == "brave":
+            text = "Mission de développement. N'effectue aucune recherche web.\n" + text
+        size = opts.part_size if opts.part_size is not None else (BRAVE_PART if name == "brave" else 0)
+        parts = split_parts(text, size, rid)
+        for old in box.glob("message*.md"):
+            old.unlink()
+        files = []
+        for i, part in enumerate(parts, 1):
+            f = box / (f"message-{i}.md" if len(parts) > 1 else "message.md")
+            f.write_text(part, encoding="utf-8")
+            files.append(str(f))
+        copied = False
+        if opts.clipboard:
+            if not 1 <= opts.clipboard <= len(parts):
+                raise BridgeError("input", f"Partie {opts.clipboard} inexistante ({len(parts)} au total).")
+            copied = to_clipboard(parts[opts.clipboard - 1])
+        raise BridgeError("relay", f"Message prêt à porter dans {BROWSER[name]}, puis relancer la "
+                          "même commande avec --reply-file.", to=BROWSER[name], request_id=rid,
+                          message_files=files, characters=[len(x) for x in parts], clipboard=copied)
+    raw = read_text(opts.reply_file, "Réponse")
     problem = "aucun objet JSON"
-    for obj in json_objects(read_text(opts.reply_file, "Réponse")):
+    for obj in json_objects(raw):
         if obj.get("request_id") != rid:
             problem = ("request_id différent : réponse à un autre message, ou code, notes ou "
                        "preuves modifiés depuis l'envoi")
             continue
         try:
-            return validate(obj), "web"
+            result = validate(obj)
         except ValueError as e:
             problem = str(e)
             break
-    raise BridgeError("bad_reply", f"Réponse de Gemini inexploitable : {problem}.")
+        archive(root, opts.cmd, name, prompt, obj)
+        return result, name
+    raise BridgeError("bad_reply", f"Réponse de {BROWSER[name]} inexploitable : {problem}.")
+
+
+def archive(root, cmd, name, prompt, reply):
+    """Garde chaque échange : Ask Brave efface les siens après 24 h d'inactivité."""
+    d = state_dir(root) / "archive"
+    d.mkdir(exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    (d / f"{stamp}-{name}-{cmd}.json").write_text(
+        json.dumps({"date": now(), "orchestrator": name, "command": cmd,
+                    "message": prompt, "reply": reply}, ensure_ascii=False, indent=2),
+        encoding="utf-8")
+
+
+def now():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def json_objects(text):
@@ -325,8 +389,9 @@ def call_model(prompt, opts):
 
 def ask(prompt, validate, opts):
     guard(prompt, opts.secrets_checked)
-    if pick_backend(opts.backend)[0] == "web":
-        return web_exchange(prompt, validate, opts)
+    name = pick_backend(opts.backend)[0]
+    if name in BROWSER:
+        return browser_exchange(name, prompt, validate, opts)
     problem = ""
     for _ in range(2):
         extra = f"\nTa réponse précédente était invalide ({problem}). Renvoie le JSON demandé." if problem else ""
@@ -334,9 +399,12 @@ def ask(prompt, validate, opts):
         candidates = [o for o in json_objects(text)]
         for obj in candidates:
             try:
-                return validate(obj), backend
+                result = validate(obj)
             except ValueError as e:
                 problem = str(e)
+                continue
+            archive(repo_root(), opts.cmd, backend, prompt, obj)
+            return result, backend
         if not candidates:
             problem = "aucun objet JSON"
     raise BridgeError("bad_reply", f"Réponse de Gemini inexploitable : {problem}.")
@@ -410,6 +478,45 @@ def save(root, s):
     os.replace(tmp, f)
 
 
+def settings(root):
+    f = state_dir(root) / "settings.json"
+    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+
+
+def remember(s, o, backend, step, r):
+    entry = {"step": step, "at": now(), "by": backend, "verdict": r["verdict"],
+             "summary": r["summary"], "issues": r["issues"]}
+    if o.notes_file:
+        entry["claude_notes"] = read_text(o.notes_file, "Notes")[:1500]
+    s["history"].append(entry)
+
+
+def journal(s, o):
+    """Résumé de reprise quand l'orchestrateur change, ou n'a aucune mémoire (Brave)."""
+    name, past = pick_backend(o.backend)[0], s["history"]
+    last = past[-1]["by"] if past else s["planned_by"]
+    if name != "brave" and last == name:
+        return ""
+    lines, used = [], 0
+    for h in reversed(past):
+        what = "relecture finale" if h["step"] == "final" else f"étape {h['step'] + 1}"
+        text = f"- {h['at']}, {what}, {BROWSER.get(h['by'], 'Gemini')} : {h['verdict']}. {h['summary']}"
+        for i in h["issues"]:
+            text += f"\n    [{i['severity']}] {i.get('file', '?')} : {i['problem']}"
+        if h.get("claude_notes"):
+            text += f"\n    Notes de Claude : {h['claude_notes']}"
+        if used + len(text) > MAX_JOURNAL:
+            lines.append(f"- ({len(past) - len(lines)} échanges plus anciens, archivés localement)")
+            break
+        lines.append(text)
+        used += len(text)
+    done = (f"{s['current']} étape(s) sur {len(s['steps'])} déjà approuvée(s)." if s["per_step"]
+            else "Relecture groupée : aucune étape n'est approuvée séparément.")
+    head = (f"Plan établi par {BROWSER.get(s['planned_by'], 'Gemini')}. {done} Tu reprends l'orchestration à ce point : respecte le plan et "
+            "les décisions déjà prises.\n")
+    return section("REPRISE", head + "\n".join(reversed(lines)))
+
+
 def progress(s):
     i, steps = s["current"], s["steps"]
     return {"done": i, "total": len(steps),
@@ -420,7 +527,11 @@ def progress(s):
 
 def cmd_check(root, o):
     name, exe = pick_backend(o.backend)
-    r = {"backend": name, "path": exe, "repo": str(root), "withheld_files": withheld(root)}
+    r = {"backend": name, "path": exe, "repo": str(root), "settings": settings(root),
+         "withheld_files": withheld(root)}
+    back = r["settings"].get("gemini_back_at")
+    if name == "brave" and back:
+        r["gemini_may_be_back"] = datetime.now().astimezone() >= datetime.fromisoformat(back)
     if name == "agy":   # ne consomme aucun message
         p = subprocess.run([exe, "login", "--status"], capture_output=True, timeout=60,
                            stdin=subprocess.DEVNULL)
@@ -450,7 +561,7 @@ def cmd_plan(root, o):
     result = {"backend": backend, "plan": plan, "session_started": False}
     if plan["steps"] and not plan["need_files"] and not plan["questions"]:
         s = {"goal": goal, "steps": plan["steps"], "current": 0, "rounds": 0,
-             "per_step": o.per_step, "final_rounds": 0, "start_tree": tree, "step_tree": tree, "history": [], "finished": False}
+             "per_step": o.per_step, "planned_by": backend, "final_rounds": 0, "start_tree": tree, "step_tree": tree, "history": [], "finished": False}
         save(root, s)
         result.update(session_started=True, progress=progress(s))
     return result
@@ -474,7 +585,7 @@ def cmd_review(root, o):
               "replan : le reste du plan ne convient plus, steps remplace l'étape courante et les suivantes. "
               "ask_user : décision réservée à l'utilisateur.\n"
               "Si Claude conteste une remarque avec une preuve valable, retire-la.\n"
-              "FORMAT : " + REVIEW_SHAPE + section("OBJECTIF", s["goal"])
+              "FORMAT : " + REVIEW_SHAPE + section("OBJECTIF", s["goal"]) + journal(s, o)
               + section("PLAN", json.dumps(s["steps"], ensure_ascii=False, indent=1))
               + section("ÉTAPE À RÉVISER", json.dumps(step, ensure_ascii=False, indent=1))
               + (section("TOURS PRÉCÉDENTS", json.dumps(previous, ensure_ascii=False, indent=1))
@@ -485,8 +596,7 @@ def cmd_review(root, o):
     r, backend = ask(prompt, valid_review, o)
     # Demander un fichier n'est pas un désaccord : cela ne consomme pas de tour.
     only_files = r["need_files"] and not r["issues"]
-    s["history"].append({"step": s["current"], "verdict": r["verdict"], "summary": r["summary"],
-                         "issues": r["issues"]})
+    remember(s, o, backend, s["current"], r)
     if r["verdict"] == "approve":
         s.update(current=s["current"] + 1, rounds=0, step_tree=now)
     elif r["verdict"] == "replan":
@@ -520,7 +630,7 @@ def cmd_final(root, o):
         raise BridgeError("max_rounds", f"{MAX_ROUNDS} relectures finales sans accord. "
                           "L'utilisateur doit trancher.", last=s["history"][-1])
     previous = [h for h in s["history"] if h["step"] == "final"]
-    extra = section("PLAN", json.dumps(s["steps"], ensure_ascii=False, indent=1))
+    extra = journal(s, o) + section("PLAN", json.dumps(s["steps"], ensure_ascii=False, indent=1))
     if previous:
         extra += section("TOURS PRÉCÉDENTS", json.dumps(previous, ensure_ascii=False, indent=1))
     r, backend = whole_review(root, o, s["goal"], s["start_tree"], snapshot(root), extra)
@@ -528,8 +638,7 @@ def cmd_final(root, o):
         s.update(finished=True, current=len(s["steps"]))
     elif r["verdict"] != "ask_user" and (r["issues"] or not r["need_files"]):
         s["final_rounds"] += 1
-    s["history"].append({"step": "final", "verdict": r["verdict"], "summary": r["summary"],
-                         "issues": r["issues"]})
+    remember(s, o, backend, "final", r)
     save(root, s)
     return {"backend": backend, "review": r, "progress": progress(s), "withheld_files": withheld(root)}
 
@@ -547,6 +656,22 @@ def cmd_audit(root, o):
     return {"backend": backend, "review": r, "withheld_files": withheld(root)}
 
 
+def cmd_use(root, o):
+    cfg = settings(root)
+    if o.to:
+        cfg["backend"] = o.to
+        cfg.pop("gemini_back_at", None)
+    if o.until:
+        try:
+            cfg["gemini_back_at"] = datetime.fromisoformat(o.until).astimezone().isoformat()
+        except ValueError:
+            raise BridgeError("input", "--until attend une date ISO, par exemple 2026-12-27T18:00.")
+    if o.account:
+        cfg["gemini_account"] = o.account
+    (state_dir(root) / "settings.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return {"settings": cfg}
+
+
 def cmd_status(root, o):
     s = load(root)
     return {"goal": s["goal"], "steps": s["steps"], "progress": progress(s), "history": s["history"]}
@@ -554,11 +679,13 @@ def cmd_status(root, o):
 
 def main():
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--backend", choices=["web", "agy", "gemini"],
+    common.add_argument("--backend", choices=["web", "brave", "agy", "gemini"],
                         help="défaut : web (application Gemini, sans clé)")
     common.add_argument("--reply-file", help="voie web : fichier contenant la réponse de Gemini")
-    common.add_argument("--clipboard", action="store_true",
-                        help="voie web : copie aussi le message dans le presse-papiers")
+    common.add_argument("--clipboard", nargs="?", type=int, const=1, metavar="PARTIE",
+                        help="copie le message (ou sa partie n) dans le presse-papiers")
+    common.add_argument("--part-size", type=int,
+                        help=f"découpe le message en parties (brave : {BRAVE_PART} par défaut, 0 = jamais)")
     common.add_argument("--model", help="modèle Gemini ; par défaut celui de la CLI")
     common.add_argument("--timeout", type=int, default=540, help="secondes par appel")
     common.add_argument("--secrets-checked", action="store_true",
@@ -586,11 +713,17 @@ def main():
     c.add_argument("--goal-file")
     c.add_argument("--base", help="commit ou branche de comparaison (défaut : HEAD)")
     sub.add_parser("status", parents=[common])
+    c = sub.add_parser("use", parents=[common], help="mémorise l'orchestrateur et le choix de compte")
+    c.add_argument("to", nargs="?", choices=["web", "brave", "agy", "gemini"])
+    c.add_argument("--until", help="retour prévu du quota Gemini (date ISO)")
+    c.add_argument("--account", choices=["connecte", "sans-compte"])
     o = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     try:
-        out, code = {"ok": True, **globals()["cmd_" + o.cmd](repo_root(), o)}, 0
+        root = repo_root()
+        o.backend = o.backend or settings(root).get("backend")
+        out, code = {"ok": True, **globals()["cmd_" + o.cmd](root, o)}, 0
     except BridgeError as e:
         if e.payload["type"] == "relay":   # pas une erreur : au tour du navigateur
             out, code = {"ok": True, "relay": e.payload}, 0

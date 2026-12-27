@@ -1,14 +1,15 @@
-# Les trois voies vers Gemini
+# Les voies possibles
 
 Il faut `git` et Python 3.9+ dans tous les cas.
 
 | Voie | Accès | Quota |
 |---|---|---|
 | `web` (défaut) | Application Gemini dans le navigateur, sans clé | celui de l'application Gemini |
+| `--backend brave` | Ask Brave dans le navigateur, gratuit, sans compte ni clé | relais quand celui de Gemini est épuisé |
 | `--backend agy` | Antigravity CLI, compte Google, sans clé | celui d'Antigravity, réduit hors abonnement Ultra |
 | `--backend gemini` | Gemini CLI, clé d'API payante ou licence Code Assist entreprise | selon la clé ou la licence |
 
-La variable `GEMINI_ORCHESTRATOR_BACKEND` change la voie par défaut. `--model` ne concerne que les deux CLI ; sur le web, l'utilisateur choisit le modèle dans l'application.
+`use <voie>` mémorise le choix pour le dépôt ; `--backend` ne vaut que pour une commande. La variable `GEMINI_ORCHESTRATOR_BACKEND` change la voie par défaut de l'ordinateur. `--model` ne concerne que les deux CLI ; sur le web, l'utilisateur choisit le modèle dans l'application.
 
 ## Web
 
